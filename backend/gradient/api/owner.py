@@ -21,6 +21,8 @@ from ..domain.matching import match_jobs
 from ..models import Application, Job, Outreach, ScrapeRun
 from ..owner import github
 from ..owner.notify import owner_profile
+from ..ingest.base import Http
+from ..owner.prepare import build_packet, greenhouse_questions
 from ..owner.queue import build_queue, lane_for, today_ist
 from ..owner.tailor import TailorError, load_master, tailor
 from ..search_index import ensure_index
@@ -43,7 +45,7 @@ def require_owner(request: Request, x_admin_token: str | None = Header(default=N
 
 router = APIRouter(prefix="/api/owner", dependencies=[Depends(require_owner)])
 
-STATUSES = ("queued", "applied", "skipped", "interview", "offer", "rejected", "ghosted")
+STATUSES = ("queued", "ready", "approved", "applied", "skipped", "interview", "offer", "rejected", "ghosted")
 
 
 def _iso(dt):
@@ -55,7 +57,7 @@ def _app_out(a: Application, j: Job | None) -> dict:
     return {
         "id": a.id, "job_id": a.job_id, "lane": a.lane, "status": a.status, "score": a.score, "reasons": a.reasons,
         "queued_on": a.queued_on, "applied_at": _iso(a.applied_at), "follow_up_at": _iso(a.follow_up_at),
-        "notes": a.notes, "tailored": bool(a.tailored),
+        "notes": a.notes, "tailored": bool(a.tailored), "packet": a.packet,
         "job": None if j is None else {
             "id": j.id, "title": j.title, "company": j.company, "url": j.url, "location": j.location_raw,
             "city": j.city, "country": j.country, "work_mode": j.work_mode, "status": j.status,
@@ -120,7 +122,7 @@ def queue(view: str = "today"):
         if view == "today":
             q = q.where(Application.queued_on == day, Application.status == "queued")
         elif view == "tracker":
-            q = q.where(Application.status.not_in(["queued", "skipped"]))
+            q = q.where(Application.status.not_in(["queued", "ready", "approved", "skipped"]))
         elif view == "backlog":
             q = q.where(Application.status == "queued", Application.queued_on < day)
         apps = s.scalars(q.order_by(Application.score.desc()).limit(300)).all()
@@ -256,6 +258,79 @@ def cv_pdf(app_id: int, which: str = "tailored"):
     name = "".join(c for c in cv.get("name", "CV") if c.isalnum()) or "CV"
     return Response(render(cv), media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{name}_CV_{safe}.pdf"', "Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------- prepare + approve in batches
+# Nothing is submitted by the server. A batch is prepared (queued -> ready), the owner reviews
+# the exact roles and approves them (ready -> approved), and scripts/apply_assist.py fills the
+# approved forms in a visible browser, leaving Submit and any CAPTCHA/login to the owner.
+
+PREPARE_MAX = 35
+
+
+class PrepareIn(BaseModel):
+    ids: list[int] | None = None
+    limit: int = Field(default=10, ge=1, le=PREPARE_MAX)
+    tailor: bool = True
+
+
+@router.post("/queue/prepare")
+async def queue_prepare(body: PrepareIn):
+    with session_scope() as s:
+        q = select(Application).where(Application.status == "queued")
+        q = q.where(Application.id.in_(body.ids)) if body.ids else q.order_by(Application.score.desc())
+        ids = list(s.scalars(q.with_only_columns(Application.id).limit(body.limit)))
+    try:
+        master = load_master()
+    except TailorError as exc:
+        raise HTTPException(503, str(exc))
+    http = Http(max_concurrency=4, per_host=2)
+    done, warnings = [], []
+    for app_id in ids:
+        with session_scope() as s:
+            a = s.get(Application, app_id)
+            j = s.get(Job, a.job_id)
+            tailored = a.tailored
+            job = {"title": j.title, "company": j.company, "description": j.description, "skills": j.skills}
+        if tailored is None and body.tailor and settings.groq_api_key:
+            try:
+                tailored = {**await asyncio.to_thread(tailor, master, job), "created_at": utcnow().isoformat()}
+            except TailorError as exc:
+                warnings.append(f"{job['company']}: CV not tailored ({exc}); the master CV will be used")
+        with session_scope() as s:
+            a = s.get(Application, app_id)
+            j = s.get(Job, a.job_id)
+            src, _, slug = (j.source_key or "").partition(":")
+            questions = await greenhouse_questions(http, slug, j.source_job_id) if src == "greenhouse" else None
+            a.tailored = tailored
+            a.packet = build_packet(master, j, tailored, questions)
+            a.status, a.updated_at = "ready", utcnow()
+            done.append(_app_out(a, j))
+    return {"prepared": done, "warnings": warnings}
+
+
+@router.get("/batch")
+def batch(status: str = "ready"):
+    if status not in ("ready", "approved"):
+        raise HTTPException(400, "status must be ready or approved")
+    with session_scope() as s:
+        rows = s.execute(select(Application, Job).join(Job, Job.id == Application.job_id)
+                         .where(Application.status == status).order_by(Application.score.desc())).all()
+        return {"items": [_app_out(a, j) for a, j in rows]}
+
+
+class ApproveIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=PREPARE_MAX)
+
+
+@router.post("/batch/approve")
+def batch_approve(body: ApproveIn):
+    """The owner's yes for these exact roles. Only ready packets can be approved."""
+    with session_scope() as s:
+        apps = list(s.scalars(select(Application).where(Application.id.in_(body.ids), Application.status == "ready")))
+        for a in apps:
+            a.status, a.updated_at = "approved", utcnow()
+        return {"approved": [a.id for a in apps]}
 
 
 # ---------------------------------------------------------------- cold outreach

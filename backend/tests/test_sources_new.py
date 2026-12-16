@@ -288,3 +288,30 @@ def test_working_nomads():
     res, _ = run(WorkingNomads(), {"workingnomads.com/api": "workingnomads.json"})
     assert len(res.jobs) == 2 and all(j.remote for j in res.jobs)
     assert res.jobs[0].url.startswith("https://www.workingnomads.com/job/")
+
+
+# ---------------------------------------------------------------- Mindcase (LinkedIn AI jobs in India)
+
+
+def test_mindcase_maps_rows_and_drops_senior_and_off_topic():
+    from gradient.ingest.sources.mindcase import Mindcase
+
+    res, http = run(Mindcase(), {"mindcase.co/library/ai-jobs-india/jobs.json": "mindcase.json"})
+    assert len(http.calls) == 1
+    assert res.seen_ids == {"4503014061", "4501854678", "111", "222", "333"}
+    by_id = {j.source_job_id: j for j in res.jobs}
+    assert "111" not in by_id and "222" not in by_id  # Director; not an AI/ML title
+    ml = by_id["333"]
+    assert ml.url == "https://www.linkedin.com/jobs/view/333" and ml.remote and ml.location == "Remote, India"
+    assert ml.posted_at.isoformat().startswith("2026-12-15")
+    assert "Applicants: 200+" in ml.description and "Seniority (LinkedIn): Entry level" in ml.description
+    assert by_id["4503014061"].location == "Bengaluru, India" and by_id["4503014061"].company == "Amazon"
+
+
+def test_mindcase_known_jobs_are_sightings_only():
+    from gradient.ingest.sources.mindcase import Mindcase
+
+    src = Mindcase()
+    src.known_ids = {"333"}
+    res, _ = run(src, {"jobs.json": "mindcase.json"})
+    assert next(j for j in res.jobs if j.source_job_id == "333").detail_skipped

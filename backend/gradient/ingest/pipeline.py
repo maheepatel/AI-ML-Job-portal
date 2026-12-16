@@ -3,6 +3,7 @@ lifecycle → liveness. Safe to run repeatedly; every stage is idempotent."""
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import time
@@ -17,12 +18,14 @@ from ..db import aware, init_db, session_scope, utcnow
 from ..domain.classify import classify
 from ..domain.normalize import fingerprint, html_to_text, parse_location, parse_salary
 from ..domain.trust import score_trust
-from ..models import Board, Job, ScrapeRun, SourceRun
+from ..models import Artifact, Board, Job, ScrapeRun, SourceRun
 from .base import FetchResult, Http, RawJob, Source
 from .discovery import board_from_url, is_ats_url
 from ..search_index import build_and_store
 from .liveness import run_liveness
 from .registry import DISABLE_AFTER_FAILURES, add_boards, build_sources, seed_from_yaml
+from .sources.inroad import inroad_boards
+from .sources.sheets import discover_sheet_boards, load_tried, norm_company, sheet_rows
 from .sources.yc import YCJobBoard, ai_hiring, crawl_yc_websites, yc_directory
 
 log = logging.getLogger("gradient.pipeline")
@@ -306,6 +309,29 @@ def expire_and_deadlines(session: Session) -> int:
 
 # ---------------------------------------------------------------- run
 
+SHEET_TRIED = "sheet_tried"  # Artifact: company -> last time its ATS slugs were probed
+
+
+async def _sheet_discovery(http: Http, per_run: int = 250) -> dict:
+    """This run's slice of companies from the public job sheets -> ATS boards (origin sheet)."""
+    rows = await sheet_rows(http)
+    with session_scope() as s:
+        known = {norm_company(c) for (c,) in s.execute(select(Job.company).distinct())}
+        for ident, company in s.execute(select(Board.ident, Board.company)):
+            known.add(norm_company(company))
+            known.add(norm_company(ident.split("|")[0]))
+        art = s.get(Artifact, SHEET_TRIED)
+        tried = load_tried(art.data if art else None)
+    now = utcnow()
+    found, tried = await discover_sheet_boards(http, rows, known, tried, now.isoformat(), per_run=per_run)
+    with session_scope() as s:
+        art = s.get(Artifact, SHEET_TRIED) or Artifact(name=SHEET_TRIED)
+        art.version, art.created_at, art.data = "1", now, json.dumps(tried).encode()
+        s.merge(art)
+    log.info("sheet discovery: %d rows, %d boards matched", len(rows), len(found))
+    return found
+
+
 
 async def run_pipeline(trigger: str = "manual", only: set[str] | None = None, liveness: bool = True) -> dict:
     init_db()
@@ -346,6 +372,8 @@ async def run_pipeline(trigger: str = "manual", only: set[str] | None = None, li
             s.add(SourceRun(run_id=run_id, source_key=src.key, source=src.name, ok=True, skipped=True, finished_at=utcnow()))
 
     log.info("run %s: %d sources due, %d skipped (min interval), %d boards seeded", run_id, len(due), len(skipped), seeded)
+    sheet_task = asyncio.create_task(_sheet_discovery(http)) if not only or "sheet" in only else None
+    inroad_task = asyncio.create_task(inroad_boards(http)) if not only or "inroad" in only else None
     # Runs alongside the sweep: this run's slice of YC company websites -> ATS boards (origin yc).
     yc_task = asyncio.create_task(crawl_yc_websites(http, yc_crawl, run_id))
     slots = asyncio.Semaphore(settings.sources_in_flight)
@@ -386,11 +414,26 @@ async def run_pipeline(trigger: str = "manual", only: set[str] | None = None, li
         log.warning("run %s: YC website crawl incomplete: %s", run_id, exc)
         yc_found = {}
 
+    sheet_found: dict = {}
+    if sheet_task is not None:
+        try:
+            sheet_found = await asyncio.wait_for(sheet_task, timeout=120)
+        except Exception as exc:
+            log.warning("run %s: sheet discovery incomplete: %s", run_id, exc)
+    inroad_found: dict = {}
+    if inroad_task is not None:
+        try:
+            inroad_found = await asyncio.wait_for(inroad_task, timeout=60)
+        except Exception as exc:
+            log.warning("run %s: Inroad board list unavailable: %s", run_id, exc)
+
     with session_scope() as s:
         dedupe_and_score(s, touched)
         totals["expired"] = expire_and_deadlines(s)
         totals.update(prune(s))
         totals["boards_discovered_yc"] = add_boards(s, set(yc_found), "yc", yc_found)
+        totals["boards_discovered_sheet"] = add_boards(s, set(sheet_found), "sheet", sheet_found)
+        totals["boards_discovered_inroad"] = add_boards(s, set(inroad_found), "inroad", inroad_found)
         totals["boards_discovered"] = add_boards(s, set(discovered), "auto", discovered)
 
     if liveness:

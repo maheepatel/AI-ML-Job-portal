@@ -4,7 +4,7 @@ import { outreachApi, ownerApi, ownerToken, type OutreachItem, type OwnerApp, ty
 import { timeAgo } from "../format";
 import { ScoreRing, TrustBadge } from "../components/ui";
 
-type Tab = "direct" | "tailor" | "backlog" | "tracker" | "outreach";
+type Tab = "direct" | "tailor" | "batch" | "backlog" | "tracker" | "outreach";
 
 export default function Apply() {
   const [authed, setAuthed] = useState<boolean | null>(null);
@@ -58,7 +58,7 @@ function Owner({ features, onLogout }: { features: Record<string, boolean>; onLo
 
   const load = useCallback(() => {
     setErr(null);
-    if (tab === "outreach") return;
+    if (tab === "outreach" || tab === "batch") return;
     const view = tab === "tracker" ? "tracker" : tab === "backlog" ? "backlog" : "today";
     ownerApi.queue(view).then(setData).catch((e) => setErr(e.message));
   }, [tab]);
@@ -105,25 +105,114 @@ function Owner({ features, onLogout }: { features: Record<string, boolean>; onLo
       <div className="chips" role="tablist" style={{ marginBottom: 16 }}>
         {([["direct", `Ready to apply${tab !== "tracker" && tab !== "backlog" && lanes.direct != null ? ` (${lanes.direct})` : ""}`],
            ["tailor", `Tailor CV first${tab !== "tracker" && tab !== "backlog" && lanes.tailor != null ? ` (${lanes.tailor})` : ""}`],
-           ["backlog", "Earlier days"], ["tracker", "Tracker"], ["outreach", "Cold emails"]] as [Tab, string][]).map(([t, label]) => (
+           ["batch", "Review & approve"], ["backlog", "Earlier days"], ["tracker", "Tracker"], ["outreach", "Cold emails"]] as [Tab, string][]).map(([t, label]) => (
           <button key={t} type="button" role="tab" aria-selected={tab === t} className={`chip${tab === t ? " on" : ""}`} onClick={() => setTab(t)}>{label}</button>
         ))}
       </div>
 
       {err && <p className="owner-err" role="alert">{err}</p>}
       {tab === "outreach" && <OutreachLog />}
-      {tab !== "outreach" && !data && !err && <p className="muted">Loading…</p>}
-      {tab !== "outreach" && data && items.length === 0 && (
+      {tab === "batch" && <BatchReview />}
+      {tab !== "outreach" && tab !== "batch" && !data && !err && <p className="muted">Loading…</p>}
+      {tab !== "outreach" && tab !== "batch" && data && items.length === 0 && (
         <div className="empty">
           {tab === "tracker" ? "Nothing applied yet. Mark roles as applied from the queue and they show up here."
             : "Nothing here. Click “Top up today's queue”, or wait for the next sweep."}
         </div>
       )}
       <div className="owner-list">
-        {tab !== "outreach" && items.map((a) => tab === "tracker"
+        {tab !== "outreach" && tab !== "batch" && items.map((a) => tab === "tracker"
           ? <TrackerRow key={a.id} a={a} onPatch={(b) => patch(a, b)} />
           : <QueueCard key={a.id} a={a} canTailor={!!features.tailoring} onPatch={(b) => patch(a, b)} />)}
       </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- prepare + approve in batches
+
+function BatchReview() {
+  const [ready, setReady] = useState<OwnerApp[] | null>(null);
+  const [approved, setApproved] = useState<OwnerApp[]>([]);
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const [busy, setBusy] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [open, setOpen] = useState<number | null>(null);
+
+  const load = useCallback(() => {
+    ownerApi.batch("ready").then((r) => setReady(r.items)).catch((e) => setMsg(e.message));
+    ownerApi.batch("approved").then((r) => setApproved(r.items)).catch(() => {});
+  }, []);
+  useEffect(load, [load]);
+
+  const prepare = async () => {
+    setBusy("prepare"); setMsg(null);
+    try {
+      const r = await ownerApi.prepare({ limit: 10 });
+      setMsg(`${r.prepared.length} applications prepared.${r.warnings.length ? " " + r.warnings.join(" ") : ""}`);
+      load();
+    } catch (e) { setMsg((e as Error).message); } finally { setBusy(null); }
+  };
+  const approve = async () => {
+    setBusy("approve"); setMsg(null);
+    try {
+      const r = await ownerApi.approve([...picked]);
+      setMsg(`${r.approved.length} approved. Run scripts/apply_assist.py on your computer to fill them; you press Submit on each.`);
+      setPicked(new Set()); load();
+    } catch (e) { setMsg((e as Error).message); } finally { setBusy(null); }
+  };
+  const toggle = (id: number) => setPicked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+
+  return (
+    <div>
+      <p className="muted" style={{ marginTop: 0 }}>
+        Prepare turns the top queued roles into full applications: form link, CV, cover letter and answers.
+        Nothing is sent until you tick roles and approve them, and even then you press Submit yourself.
+      </p>
+      <div className="owner-actions" style={{ marginBottom: 12 }}>
+        <button type="button" className="btn btn-ghost" onClick={prepare} disabled={!!busy}>{busy === "prepare" ? "Preparing…" : "Prepare next 10"}</button>
+        <button type="button" className="btn btn-ink btn-sm" onClick={approve} disabled={!!busy || picked.size === 0}>
+          {busy === "approve" ? "Approving…" : `Approve ${picked.size || ""} selected`}
+        </button>
+        {ready && ready.length > 0 && (
+          <button type="button" className="btn btn-ghost" onClick={() => setPicked(new Set(ready.map((a) => a.id)))}>Select all</button>
+        )}
+      </div>
+      {msg && <p className="owner-note" role="status">{msg}</p>}
+      {ready === null ? <p className="muted">Loading…</p> : ready.length === 0 ? (
+        <div className="empty">No prepared applications. Click “Prepare next 10”.</div>
+      ) : (
+        <div className="owner-list">
+          {ready.map((a) => a.job && a.packet && (
+            <article key={a.id} className="owner-card">
+              <div className="owner-card-top">
+                <label style={{ display: "flex", gap: 10, alignItems: "flex-start", cursor: "pointer" }}>
+                  <input type="checkbox" checked={picked.has(a.id)} onChange={() => toggle(a.id)} aria-label={`Approve ${a.job.title} at ${a.job.company}`} />
+                  <span>
+                    <b>{a.job.title}</b> · {a.job.company}
+                    <span className="muted"> · {a.score}% match · {a.packet.target.ats} · {a.packet.cv === "tailored" ? "tailored CV" : "master CV"}</span>
+                  </span>
+                </label>
+                <a className="btn btn-ghost" style={{ marginLeft: "auto" }} href={a.packet.target.form_url} target="_blank" rel="noreferrer noopener">Open form</a>
+              </div>
+              {a.packet.needs_you.length > 0 && <p className="owner-due" style={{ margin: "6px 0" }}>Needs you: {a.packet.needs_you.join("; ")}</p>}
+              {!a.packet.target.autofill && <p className="muted" style={{ margin: "6px 0" }}>This form can't be auto-filled; use the answers below.</p>}
+              <button type="button" className="btn btn-ghost" onClick={() => setOpen(open === a.id ? null : a.id)}>{open === a.id ? "Hide details" : "Cover letter & answers"}</button>
+              {open === a.id && (
+                <div style={{ marginTop: 8 }}>
+                  <pre style={{ whiteSpace: "pre-wrap", fontFamily: "inherit" }}>{a.packet.cover_letter}</pre>
+                  <ul>{a.packet.fields.filter((f) => f.value).map((f) => <li key={f.label}><b>{f.label}:</b> {f.value.slice(0, 200)}</li>)}</ul>
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
+      {approved.length > 0 && (
+        <p className="muted" style={{ marginTop: 16 }}>
+          {approved.length} approved and waiting to be filled: {approved.map((a) => a.job?.company).join(", ")}.
+        </p>
+      )}
     </div>
   );
 }

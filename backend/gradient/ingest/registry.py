@@ -13,6 +13,7 @@ from .sources.ats_extra import EXTRA_ATS
 from .sources.bigtech import Amazon, Microsoft, Workday
 from .sources.boards import BOARD_SOURCES
 from .sources.linkedin import LinkedInGuest
+from .sources.mindcase import Mindcase
 from .sources.oracle import OracleHCM
 from .sources.regional import REGIONAL_SOURCES
 from .sources.simplify import Simplify
@@ -22,16 +23,17 @@ from .sources.yc import YCJobBoard
 ATS_TYPES = {**CORE_ATS, **EXTRA_ATS}
 BOARD_TYPES = (*ATS_TYPES, "workday", "oracle")
 YC_BOARDS_FILE = settings.companies_file.with_name("yc_boards.yaml")
+SHEET_BOARDS_FILE = settings.companies_file.with_name("sheet_boards.yaml")
 
 DISABLE_AFTER_FAILURES = 5
 
 
 def seed_from_yaml(session: Session) -> int:
-    """Insert boards from companies.yaml (origin curated) and yc_boards.yaml (origin yc) that
-    are not in the DB yet."""
+    """Insert boards from companies.yaml (origin curated), yc_boards.yaml (origin yc) and
+    sheet_boards.yaml (origin sheet) that are not in the DB yet."""
     existing = {(b.ats, b.ident) for b in session.scalars(select(Board))}
     added = 0
-    for path, origin in ((settings.companies_file, "curated"), (YC_BOARDS_FILE, "yc")):
+    for path, origin in ((settings.companies_file, "curated"), (YC_BOARDS_FILE, "yc"), (SHEET_BOARDS_FILE, "sheet")):
         if path.exists():
             added += _seed_file(session, path, origin, existing)
     return added
@@ -93,7 +95,7 @@ def board_source(board: Board) -> Source | None:
 
 def build_sources(session: Session, only: set[str] | None = None) -> list[Source]:
     sources: list[Source] = [Amazon(), Microsoft(), Simplify("newgrad"), Simplify("internships")]
-    sources += [cls() for cls in (*BOARD_SOURCES, *REGIONAL_SOURCES)]
+    sources += [cls() for cls in (*BOARD_SOURCES, *REGIONAL_SOURCES, Mindcase)]
     sources.append(YCJobBoard())  # the pipeline hands it this run's company slice
     if settings.enable_linkedin:
         sources.append(LinkedInGuest())

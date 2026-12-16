@@ -144,3 +144,60 @@ def test_queue_skips_stale_roles(monkeypatch):
     monkeypatch.setattr(q, "ensure_index", lambda s: None)
     with session_scope() as s:
         assert q.build_queue(s, {"skills": []}, cap=5) == []
+
+
+# ---------------------------------------------------------------- prepare + batch approval
+
+FULL_CV = {**CV, "contact": {"email": "t@example.com", "phone": "+91-1", "location": "Bangalore, India",
+                             "links": [["LinkedIn", "https://linkedin.com/in/t"], ["GitHub", "https://github.com/t"]]},
+           "facts": {"years_experience": "2", "work_authorization": "Indian citizen", "notice_period": ""}}
+
+
+def test_packet_answers_known_questions_and_flags_the_rest():
+    from gradient.owner.prepare import build_packet
+
+    job = Job(title="ML Engineer", company="Acme", source="greenhouse", source_key="greenhouse:acme", source_job_id="42", url="u")
+    questions = [{"label": "First Name", "required": True, "fields": [{"name": "first_name"}]},
+                 {"label": "LinkedIn Profile", "required": False, "fields": [{"name": "question_1"}]},
+                 {"label": "What is your notice period?", "required": True, "fields": [{"name": "question_2"}]},
+                 {"label": "Describe your favourite paper", "required": True, "fields": [{"name": "question_3"}]}]
+    p = build_packet(FULL_CV, job, None, questions)
+    assert p["target"]["form_url"] == "https://job-boards.greenhouse.io/acme/jobs/42" and p["target"]["autofill"]
+    vals = {f["label"]: f["value"] for f in p["fields"]}
+    assert vals["First Name"] == "Test" and vals["LinkedIn Profile"] == "https://linkedin.com/in/t"
+    assert p["needs_you"] == ["What is your notice period?", "Describe your favourite paper"]
+    assert "Acme" in p["cover_letter"] and "ML Engineer" in p["cover_letter"]
+
+
+def test_lever_and_unknown_ats_targets():
+    from gradient.owner.prepare import apply_target
+
+    lever = apply_target(Job(source="lever", source_key="lever:acme", source_job_id="abc", url="u"))
+    assert lever["form_url"] == "https://jobs.lever.co/acme/abc/apply"
+    other = apply_target(Job(source="workday", source_key="workday:x", source_job_id="9", url="https://wd/9"))
+    assert other == {"ats": "workday", "slug": "x", "job_ref": "9", "form_url": "https://wd/9", "autofill": False}
+
+
+def test_prepare_then_approve_only_what_the_owner_picked(owner, monkeypatch):
+    import gradient.api.owner as api
+
+    monkeypatch.setattr(api, "load_master", lambda: FULL_CV)
+    monkeypatch.setattr(settings, "groq_api_key", None)
+    ids = []
+    for n in (1, 2):
+        jid = _job(jid=str(n), fp=f"fp{n}", source_key="lever:acme", source="lever")
+        with session_scope() as s:
+            a = Application(job_id=jid, lane="direct", status="queued", score=80 + n, queued_on=q.today_ist(),
+                            created_at=utcnow(), updated_at=utcnow())
+            s.add(a)
+            s.flush()
+            ids.append(a.id)
+    r = owner.post("/api/owner/queue/prepare", json={"limit": 5}).json()
+    assert len(r["prepared"]) == 2 and all(x["status"] == "ready" for x in r["prepared"])
+    assert owner.get("/api/owner/queue?view=tracker").json()["items"] == []  # not applied yet
+    assert owner.post("/api/owner/batch/approve", json={"ids": [ids[0]]}).json() == {"approved": [ids[0]]}
+    approved = owner.get("/api/owner/batch?status=approved").json()["items"]
+    assert [x["id"] for x in approved] == [ids[0]] and approved[0]["packet"]["target"]["ats"] == "lever"
+    assert [x["id"] for x in owner.get("/api/owner/batch").json()["items"]] == [ids[1]]
+    # approving something that isn't ready does nothing
+    assert owner.post("/api/owner/batch/approve", json={"ids": [ids[0]]}).json() == {"approved": []}

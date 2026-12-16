@@ -85,7 +85,7 @@ class Board(Base):
     ats: Mapped[str] = mapped_column(String(30), index=True)  # greenhouse | lever | ashby | workday …
     ident: Mapped[str] = mapped_column(String(200))  # slug, or "tenant|wd|site" for workday
     company: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    origin: Mapped[str] = mapped_column(String(20), default="curated")  # curated | simplify | yc | auto
+    origin: Mapped[str] = mapped_column(String(20), default="curated")  # curated | simplify | yc | sheet | inroad | auto
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
     last_ok_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -144,7 +144,8 @@ class Application(Base):
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), unique=True, index=True)
     lane: Mapped[str] = mapped_column(String(10), default="direct")  # direct | tailor
     status: Mapped[str] = mapped_column(String(12), default="queued", index=True)
-    # queued | applied | skipped | interview | offer | rejected | ghosted
+    # queued | ready | approved | applied | skipped | interview | offer | rejected | ghosted
+    # ready = packet prepared, waiting for the owner; approved = owner said yes, form not sent yet
     score: Mapped[int] = mapped_column(Integer, default=0)
     reasons: Mapped[dict] = mapped_column(JSON, default=dict)  # matched/missing skills, why, breakdown
     queued_on: Mapped[str] = mapped_column(String(10), index=True)  # IST date, YYYY-MM-DD (daily cap)
@@ -153,6 +154,7 @@ class Application(Base):
     applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     follow_up_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     tailored: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    packet: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # owner/prepare.py: form answers, URL, letter
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
