@@ -334,6 +334,28 @@ async def _sheet_discovery(http: Http, per_run: int = 250) -> dict:
 
 
 async def run_pipeline(trigger: str = "manual", only: set[str] | None = None, liveness: bool = True) -> dict:
+    """One sweep. If it crashes, the run row keeps the error (shown on /api/runs) before re-raising."""
+    ctx: dict = {}
+    try:
+        return await _run_pipeline(ctx, trigger, only, liveness)
+    except BaseException as exc:
+        if ctx.get("run_id"):
+            import traceback
+
+            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-1500:]
+            try:
+                with session_scope() as s:
+                    run = s.get(ScrapeRun, ctx["run_id"])
+                    run.status, run.finished_at = "failed", utcnow()
+                    run.stats = {**(run.stats or {}), "error": f"{type(exc).__name__}: {exc}"[:500], "traceback": tb,
+                                 "stage": ctx.get("stage")}
+            except Exception:
+                log.exception("could not record the crash of run %s", ctx["run_id"])
+        raise
+
+
+async def _run_pipeline(ctx: dict, trigger: str, only: set[str] | None, liveness: bool) -> dict:
+    ctx["stage"] = "setup"
     init_db()
     t0 = time.perf_counter()
     http = Http()
@@ -353,7 +375,7 @@ async def run_pipeline(trigger: str = "manual", only: set[str] | None = None, li
         run = ScrapeRun(started_at=utcnow(), trigger=trigger, status="running")
         s.add(run)
         s.flush()
-        run_id = run.id
+        run_id = ctx["run_id"] = run.id
         all_sources = build_sources(s, only)
         due = [src for src in all_sources if _due(s, src)]
         skipped = [src for src in all_sources if src not in due]
@@ -384,9 +406,22 @@ async def run_pipeline(trigger: str = "manual", only: set[str] | None = None, li
 
     def persist(src, result, error, duration) -> None:
         """Runs in a worker thread, one source at a time (single DB writer)."""
-        with session_scope() as s:
-            run = s.get(ScrapeRun, run_id)
-            r = _process_source(s, run, src, result, error, duration, touched, discovered)
+        touched_here: set[str] = set()
+        try:
+            with session_scope() as s:
+                run = s.get(ScrapeRun, run_id)
+                r = _process_source(s, run, src, result, error, duration, touched_here, discovered)
+            touched.update(touched_here)
+        except Exception as exc:  # a write that fails (bad row, dropped connection) costs one source, not the run
+            log.exception("run %s: saving %s failed", run_id, src.key)
+            failed.append(src.key)
+            try:
+                with session_scope() as s:
+                    s.add(SourceRun(run_id=run_id, source_key=src.key, source=src.name, ok=False, duration_ms=duration,
+                                    error=f"save failed: {type(exc).__name__}: {exc}"[:480], finished_at=utcnow()))
+            except Exception:
+                log.exception("run %s: could not record the failure of %s", run_id, src.key)
+            return
         if r["ok"]:
             for k in ("fetched", "kept", "new", "closed", "reopened"):
                 totals[k] += r[k]
@@ -400,6 +435,7 @@ async def run_pipeline(trigger: str = "manual", only: set[str] | None = None, li
 
     # Stream: each source is persisted as soon as it finishes, so the site fills in during
     # the sweep and memory stays flat no matter how many boards the registry grows to.
+    ctx["stage"] = "fetch"
     done = 0
     for next_done in asyncio.as_completed([_fetch_one(src, http, slots) for src in due]):
         src, result, error, duration = await next_done
@@ -427,21 +463,31 @@ async def run_pipeline(trigger: str = "manual", only: set[str] | None = None, li
         except Exception as exc:
             log.warning("run %s: Inroad board list unavailable: %s", run_id, exc)
 
+    ctx["stage"] = "dedupe"
     with session_scope() as s:
         dedupe_and_score(s, touched)
         totals["expired"] = expire_and_deadlines(s)
         totals.update(prune(s))
-        totals["boards_discovered_yc"] = add_boards(s, set(yc_found), "yc", yc_found)
-        totals["boards_discovered_sheet"] = add_boards(s, set(sheet_found), "sheet", sheet_found)
-        totals["boards_discovered_inroad"] = add_boards(s, set(inroad_found), "inroad", inroad_found)
-        totals["boards_discovered"] = add_boards(s, set(discovered), "auto", discovered)
+    # Board discovery is a bonus: a bad discovered board must not undo the sweep's results.
+    ctx["stage"] = "discovery"
+    for origin, found in (("yc", yc_found), ("sheet", sheet_found), ("inroad", inroad_found), ("auto", discovered)):
+        try:
+            with session_scope() as s:
+                totals["boards_discovered" + ("" if origin == "auto" else f"_{origin}")] = add_boards(s, set(found), origin, found)
+        except Exception:
+            log.exception("run %s: adding %s boards failed", run_id, origin)
 
     if liveness:
-        live = await run_liveness(http, settings.liveness_batch)
-        totals["liveness_checked"], totals["liveness_closed"] = live["checked"], live["closed"]
-        if live["closed_fps"]:
-            with session_scope() as s:
-                dedupe_and_score(s, live["closed_fps"])
+        ctx["stage"] = "liveness"
+        try:
+            live = await run_liveness(http, settings.liveness_batch)
+            totals["liveness_checked"], totals["liveness_closed"] = live["checked"], live["closed"]
+            if live["closed_fps"]:
+                with session_scope() as s:
+                    dedupe_and_score(s, live["closed_fps"])
+        except Exception:
+            log.exception("run %s: liveness checks failed (jobs stay as they were)", run_id)
+    ctx["stage"] = "index"
 
     # Publish the match index so the web tier only has to load it, never fit it.
     try:

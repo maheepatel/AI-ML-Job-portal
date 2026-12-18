@@ -158,3 +158,33 @@ def test_borrowed_posted_times_are_cleared():
     with session_scope() as s:
         assert clear_borrowed_posted_times(s) == 1
     assert job("1").posted_at is None and job("2").posted_at is not None
+
+
+def test_writes_are_fitted_to_postgres_limits():
+    """NUL bytes and over-long values used to abort whole sweeps on Neon (SQLite stores them silently)."""
+    with session_scope() as s:
+        run = ScrapeRun(started_at=utcnow(), trigger="test", status="running")
+        s.add(run)
+        s.flush()
+        s.add(SourceRun(run_id=run.id, source_key="k" * 400, source="x\x00y", ok=False, error="e" * 900, finished_at=utcnow()))
+    with session_scope() as s:
+        sr = s.scalars(select(SourceRun)).one()
+        assert len(sr.source_key) == 160 and sr.source == "xy" and len(sr.error) == 500
+
+
+def test_a_crashed_run_records_its_error(monkeypatch):
+    import asyncio
+
+    from gradient.ingest import pipeline
+
+    def boom(*_a, **_k):
+        raise RuntimeError("expiry exploded")
+
+    monkeypatch.setattr(pipeline, "build_sources", lambda s, only: [])
+    monkeypatch.setattr(pipeline, "seed_from_yaml", lambda s: 0)
+    monkeypatch.setattr(pipeline, "expire_and_deadlines", boom)
+    with pytest.raises(RuntimeError):
+        asyncio.run(pipeline.run_pipeline("test", {"nothing"}, liveness=False))
+    with session_scope() as s:
+        run = s.scalars(select(ScrapeRun)).one()
+    assert run.status == "failed" and "exploded" in run.stats["error"] and run.stats["stage"] == "dedupe"

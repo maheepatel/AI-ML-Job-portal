@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import String, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from .config import DATA_DIR, settings
@@ -52,6 +52,34 @@ if _is_sqlite:
 
 
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+
+def _fit(value, limit: int | None):
+    """Postgres rejects NUL bytes and over-long VARCHARs that SQLite silently stores."""
+    if isinstance(value, str):
+        if "\x00" in value:
+            value = value.replace("\x00", "")
+        if limit and len(value) > limit:
+            value = value[:limit]
+    return value
+
+
+@event.listens_for(Session, "before_flush")
+def _fit_strings(session: Session, _ctx, _instances) -> None:
+    # One scraped value that doesn't fit used to abort the whole sweep on Neon only.
+    for obj in list(session.new) + list(session.dirty):
+        table = getattr(obj, "__table__", None)
+        if table is None:
+            continue
+        for col in table.columns:
+            if not isinstance(col.type, String):  # Text is a String subclass (no length, NULs still stripped)
+                continue
+            key = col.key
+            cur = obj.__dict__.get(key)
+            if isinstance(cur, str):
+                fixed = _fit(cur, getattr(col.type, "length", None))
+                if fixed is not cur:
+                    setattr(obj, key, fixed)
 
 
 def init_db() -> None:

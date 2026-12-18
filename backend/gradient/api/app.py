@@ -280,6 +280,14 @@ def _stats():
     }
 
 
+def _public_stats(stats: dict | None) -> dict:
+    """Run stats minus the long lists, the traceback and any database host in a crash message."""
+    out = {k: v for k, v in (stats or {}).items() if k not in ("failed_sources", "traceback")}
+    if isinstance(out.get("error"), str):
+        out["error"] = re.sub(r"(postgres(ql)?(\+\w+)?://\S+|\S*neon\.tech\S*|\d{1,3}(\.\d{1,3}){3})", "[redacted]", out["error"])
+    return out
+
+
 @app.get("/api/runs")
 def runs(limit: int = Query(default=12, le=50)):
     with db() as s:
@@ -303,7 +311,7 @@ def runs(limit: int = Query(default=12, le=50)):
         closures = dict(s.execute(select(Job.close_reason, func.count()).where(Job.status == "closed").group_by(Job.close_reason)).all())
     return {
         "runs": [{"id": r.id, "started_at": iso(r.started_at), "finished_at": iso(r.finished_at), "status": r.status,
-                  "trigger": r.trigger, "stats": {k: v for k, v in (r.stats or {}).items() if k != "failed_sources"}} for r in rs],
+                  "trigger": r.trigger, "stats": _public_stats(r.stats)} for r in rs],
         "sources": sources, "boards": boards, "boards_disabled": disabled, "closures": closures,
     }
 
