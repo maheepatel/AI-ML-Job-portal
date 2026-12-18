@@ -120,9 +120,13 @@ export const api = {
 
 export interface OwnerApp {
   id: number;
-  job_id: number;
+  job_id: number | null;
   lane: "direct" | "tailor";
-  status: "queued" | "ready" | "approved" | "applied" | "skipped" | "interview" | "offer" | "rejected" | "ghosted";
+  status: "queued" | "ready" | "approved" | "applied" | "skipped" | "assessment" | "interview" | "offer" | "rejected" | "ghosted";
+  origin: "queue" | "manual" | "email";
+  last_email_at: string | null;
+  last_email_kind: string | null;
+  emails?: { kind: string; subject: string; at: string }[];
   score: number;
   reasons: { matched_skills?: string[]; missing_skills?: string[]; why?: string[] };
   queued_on: string;
@@ -131,8 +135,20 @@ export interface OwnerApp {
   notes: string | null;
   tailored: boolean;
   packet: Packet | null;
-  job: { id: number; title: string; company: string; url: string; location: string; city: string | null; country: string | null;
-         work_mode: string; status: string; trust_label: TrustLabel; source: string; live_since: string | null } | null;
+  job: { id: number | null; title: string; company: string; url: string | null; location: string | null; city: string | null;
+         country: string | null; work_mode: string | null; status: string | null; trust_label: TrustLabel | null; source: string;
+         live_since: string | null } | null;
+}
+
+export interface MailSync {
+  ok: boolean; reason?: string; at: string; scanned?: number; job_mails?: number; updated?: number; created?: number;
+  unchanged?: number; unmatched?: number; ghosted?: number;
+}
+
+export interface MailStatus {
+  configured: boolean;
+  last_sync: MailSync | null;
+  events: { id: number; kind: string; company: string | null; role: string | null; subject: string; at: string; application_id: number | null }[];
 }
 
 export interface Packet {
@@ -214,6 +230,11 @@ export const ownerApi = {
     owner<{ prepared: OwnerApp[]; warnings: string[] }>("/queue/prepare", { method: "POST", body: JSON.stringify(body) }),
   batch: (status: "ready" | "approved") => owner<{ items: OwnerApp[] }>(`/batch?status=${status}`),
   approve: (ids: number[]) => owner<{ approved: number[] }>("/batch/approve", { method: "POST", body: JSON.stringify({ ids }) }),
+  add: (body: { company: string; title?: string; url?: string; status?: string; applied_on?: string; notes?: string }) =>
+    owner<OwnerApp>("/applications", { method: "POST", body: JSON.stringify(body) }),
+  remove: (id: number) => owner<{ deleted: number }>(`/applications/${id}`, { method: "DELETE" }),
+  mail: () => owner<MailStatus>("/mail"),
+  mailSync: () => owner<MailSync>("/mail/sync", { method: "POST" }),
   scrape: () => owner<{ started: boolean; reason?: string }>("/scrape", { method: "POST" }),
   scrapeStatus: () => owner<ScrapeStatus>("/scrape"),
   pdf: async (id: number, which: "tailored" | "master", filename: string) => {

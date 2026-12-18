@@ -11,6 +11,7 @@
   queue                                                   top up today's apply queue (owner profile)
   signals                                                 hiring posts + funded startups + founders
   notify [--event schedule]                               queue + after-sweep email (run by the workflow)
+  mailsync [--days 4]                                     update application statuses from the owner's Gmail
 """
 
 import argparse
@@ -44,6 +45,8 @@ def main() -> None:
     sub.add_parser("signals")
     nt = sub.add_parser("notify")
     nt.add_argument("--event", default="schedule")
+    ms = sub.add_parser("mailsync")
+    ms.add_argument("--days", type=int, default=None)
     rs = sub.add_parser("restore")
     rs.add_argument("snapshot")
     args = ap.parse_args()
@@ -94,6 +97,13 @@ def main() -> None:
         from .signals.run import run_signals
 
         print(json.dumps(run_signals(), indent=2, default=str))
+    elif args.cmd == "mailsync":
+        from .db import init_db, session_scope
+        from .owner.mailsync import run_mail_sync
+
+        init_db()
+        with session_scope() as s:
+            print(json.dumps(run_mail_sync(s, args.days), indent=2, default=str))
     elif args.cmd in ("queue", "notify"):
         from .db import init_db, session_scope
         from .owner.notify import after_sweep, owner_profile

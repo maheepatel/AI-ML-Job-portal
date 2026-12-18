@@ -303,3 +303,28 @@ h1, h2, h3, h4 { font-family: var(--display); font-weight: 700; margin: 0; line-
 .email-guesses { display: flex; gap: 6px; flex-wrap: wrap; }
 .email-guesses .chip { min-height: 32px; padding: 6px 12px; font-weight: 500; }
 .owner-diff > .btn { justify-self: start; }
+
+/* ---- application tracker */
+.tracker-pipeline { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+.tracker-stage { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 12px; border-radius: 12px;
+  border: 1px solid var(--line, #e5e7eb); background: var(--card, #fff); cursor: pointer; text-align: left; font: inherit; color: inherit; }
+.tracker-stage b { font-size: 20px; line-height: 1.1; }
+.tracker-stage span { font-size: 12px; opacity: .7; }
+.tracker-stage.on { outline: 2px solid currentColor; }
+.tracker-stage.s-assessment b, .tracker-dot.s-assessment { color: #b45309; }
+.tracker-stage.s-interview b, .tracker-dot.s-interview { color: #1d4ed8; }
+.tracker-stage.s-offer b, .tracker-dot.s-offer { color: #047857; }
+.tracker-stage.s-rejected b, .tracker-dot.s-rejected { color: #b91c1c; }
+.tracker-stage.s-ghosted b { opacity: .55; }
+.tracker-tools { display: flex; gap: 8px; align-items: center; }
+.tracker-add { display: grid; grid-template-columns: 1.2fr 1.2fr 1.4fr .9fr .9fr auto; gap: 8px; align-items: center; }
+.tracker-add input, .tracker-add select { min-width: 0; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line, #e5e7eb); font: inherit; }
+.tracker-origin { margin-left: 8px; font-size: 11px; padding: 2px 6px; border-radius: 999px; background: rgba(99, 102, 241, .1); color: #4338ca; }
+.tracker-mail { display: inline-flex; align-items: center; gap: 4px; margin-top: 4px; padding: 0; border: 0; background: none; font: inherit; font-size: 13px; color: inherit; cursor: pointer; opacity: .85; }
+.tracker-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: currentColor; color: #6b7280; }
+.tracker-mails { margin: 6px 0 0; padding-left: 4px; list-style: none; font-size: 13px; display: grid; gap: 4px; }
+@media (max-width: 720px) {
+  .tracker-pipeline { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .tracker-add { grid-template-columns: 1fr 1fr; }
+  .tracker-tools { flex-wrap: wrap; }
+}

@@ -47,6 +47,16 @@ jobs:
         continue-on-error: true
         run: |
           python -m gradient.cli signals 2>&1 | grep -v "INFO: Fetched"
+      # Application statuses from the owner's Gmail (IMAP, same app password as the alert email).
+      # Read-only; stores subject/sender/status only. Never fails the run.
+      - name: Application status from email
+        if: success()
+        continue-on-error: true
+        env:
+          GRADIENT_SMTP_USER: ${{ secrets.GRADIENT_SMTP_USER }}
+          GRADIENT_SMTP_PASSWORD: ${{ secrets.GRADIENT_SMTP_PASSWORD }}
+        run: |
+          python -m gradient.cli mailsync
       # Fill today's apply queue and email it. Needs the owner profile + Gmail app password as
       # secrets; without them this step logs a warning and passes, so the sweep never fails on it.
       - name: Apply queue + email

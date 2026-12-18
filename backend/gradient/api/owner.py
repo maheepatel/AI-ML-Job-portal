@@ -18,8 +18,9 @@ from sqlalchemy import func, select
 from ..config import settings
 from ..db import aware, session_scope, utcnow
 from ..domain.matching import match_jobs
-from ..models import Application, Job, Outreach, ScrapeRun
+from ..models import Application, Job, MailEvent, Outreach, ScrapeRun
 from ..owner import github
+from ..owner.mailsync import last_sync, run_mail_sync
 from ..owner.notify import owner_profile
 from ..ingest.base import Http
 from ..owner.prepare import build_packet, greenhouse_questions
@@ -45,7 +46,8 @@ def require_owner(request: Request, x_admin_token: str | None = Header(default=N
 
 router = APIRouter(prefix="/api/owner", dependencies=[Depends(require_owner)])
 
-STATUSES = ("queued", "ready", "approved", "applied", "skipped", "interview", "offer", "rejected", "ghosted")
+STATUSES = ("queued", "ready", "approved", "applied", "skipped", "assessment", "interview", "offer", "rejected", "ghosted")
+SENT = ("applied", "assessment", "interview", "offer", "rejected", "ghosted")
 
 
 def _iso(dt):
@@ -58,7 +60,10 @@ def _app_out(a: Application, j: Job | None) -> dict:
         "id": a.id, "job_id": a.job_id, "lane": a.lane, "status": a.status, "score": a.score, "reasons": a.reasons,
         "queued_on": a.queued_on, "applied_at": _iso(a.applied_at), "follow_up_at": _iso(a.follow_up_at),
         "notes": a.notes, "tailored": bool(a.tailored), "packet": a.packet,
-        "job": None if j is None else {
+        "origin": a.origin or "queue", "last_email_at": _iso(a.last_email_at), "last_email_kind": a.last_email_kind,
+        "job": {"id": None, "title": a.title or "(role not given)", "company": a.company or "?", "url": a.url, "location": None,
+                "city": None, "country": None, "work_mode": None, "status": None, "trust_label": None, "source": a.origin,
+                "live_since": None} if j is None else {
             "id": j.id, "title": j.title, "company": j.company, "url": j.url, "location": j.location_raw,
             "city": j.city, "country": j.country, "work_mode": j.work_mode, "status": j.status,
             "trust_label": j.trust_label, "source": j.source, "live_since": _iso(j.posted_at or j.first_seen_at),
@@ -126,12 +131,21 @@ def queue(view: str = "today"):
         elif view == "backlog":
             q = q.where(Application.status == "queued", Application.queued_on < day)
         apps = s.scalars(q.order_by(Application.score.desc()).limit(300)).all()
-        jobs = {j.id: j for j in s.scalars(select(Job).where(Job.id.in_([a.job_id for a in apps])))} if apps else {}
+        jobs = {j.id: j for j in s.scalars(select(Job).where(Job.id.in_([a.job_id for a in apps if a.job_id])))} if apps else {}
         counts = dict(s.execute(select(Application.status, func.count()).group_by(Application.status)).all())
         today_n = s.scalar(select(func.count()).select_from(Application).where(Application.queued_on == day)) or 0
         items = [_app_out(a, jobs.get(a.job_id)) for a in apps]
-    sent = sum(counts.get(k, 0) for k in ("applied", "interview", "offer", "rejected", "ghosted"))
-    replies = counts.get("interview", 0) + counts.get("offer", 0)
+        if view == "tracker" and apps:
+            mails: dict[int, list] = {}
+            for e in s.scalars(select(MailEvent).where(MailEvent.application_id.in_([a.id for a in apps]))
+                               .order_by(MailEvent.received_at.desc())):
+                mails.setdefault(e.application_id, []).append({"kind": e.kind, "subject": e.subject, "at": _iso(e.received_at)})
+            for it in items:
+                it["emails"] = mails.get(it["id"], [])[:6]
+            # Most recent activity first: that's what needs a reply.
+            items.sort(key=lambda it: it["last_email_at"] or it["applied_at"] or "", reverse=True)
+    sent = sum(counts.get(k, 0) for k in SENT)
+    replies = counts.get("assessment", 0) + counts.get("interview", 0) + counts.get("offer", 0)
     return {"day": day, "items": items, "counts": counts, "queued_today": today_n, "cap": settings.daily_apply_cap,
             "callback_rate": round(100 * replies / sent, 1) if sent else None, "applied_total": sent}
 
@@ -172,7 +186,65 @@ def update_application(app_id: int, patch: AppPatch):
         if patch.follow_up_days is not None:
             a.follow_up_at = now + timedelta(days=patch.follow_up_days)
         a.updated_at = now
-        return _app_out(a, s.get(Job, a.job_id))
+        return _app_out(a, s.get(Job, a.job_id) if a.job_id else None)
+
+
+class ManualApp(BaseModel):
+    company: str = Field(min_length=1, max_length=200)
+    title: str | None = Field(default=None, max_length=300)
+    url: str | None = Field(default=None, max_length=1000, pattern=r"^https?://")
+    status: str = Field(default="applied", pattern="^(" + "|".join(SENT) + ")$")
+    applied_on: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    notes: str | None = Field(default=None, max_length=4000)
+
+
+@router.post("/applications")
+def add_application(body: ManualApp):
+    """Track a role applied to anywhere (LinkedIn Easy Apply, a referral, a company site)."""
+    now = utcnow()
+    when = datetime.fromisoformat(body.applied_on).replace(hour=6, tzinfo=timezone.utc) if body.applied_on else now
+    with session_scope() as s:
+        a = Application(job_id=None, origin="manual", company=body.company.strip(), title=(body.title or "").strip() or None,
+                        url=body.url, status=body.status, lane="direct", score=0, reasons={}, notes=body.notes,
+                        queued_on=(when + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d"), created_at=now, updated_at=now,
+                        applied_at=when, follow_up_at=when + timedelta(days=7) if body.status == "applied" else None)
+        s.add(a)
+        s.flush()
+        return _app_out(a, None)
+
+
+@router.delete("/applications/{app_id}")
+def delete_application(app_id: int):
+    """Only rows added by hand or from email; queue rows are skipped instead, so the cap stays honest."""
+    with session_scope() as s:
+        a = s.get(Application, app_id)
+        if a is None:
+            raise HTTPException(404, "Not found")
+        if a.job_id is not None:
+            raise HTTPException(409, "Queue items can't be deleted; mark them skipped")
+        s.delete(a)
+    return {"deleted": app_id}
+
+
+@router.get("/mail")
+def mail_status():
+    with session_scope() as s:
+        events = s.scalars(select(MailEvent).order_by(MailEvent.received_at.desc()).limit(40)).all()
+        return {"configured": bool(settings.smtp_user and settings.smtp_password), "last_sync": last_sync(s),
+                "events": [{"id": e.id, "kind": e.kind, "company": e.company, "role": e.role, "subject": e.subject,
+                            "at": _iso(e.received_at), "application_id": e.application_id} for e in events]}
+
+
+@router.post("/mail/sync")
+async def mail_sync():
+    def run():
+        with session_scope() as s:
+            return run_mail_sync(s)
+
+    result = await asyncio.to_thread(run)
+    if not result.get("ok"):
+        raise HTTPException(409 if "No Gmail" in result.get("reason", "") else 502, result.get("reason", "Sync failed"))
+    return result
 
 
 @router.post("/jobs/{job_id}/save")
@@ -211,7 +283,9 @@ async def tailor_cv(app_id: int):
         a = s.get(Application, app_id)
         if a is None:
             raise HTTPException(404, "Not found")
-        j = s.get(Job, a.job_id)
+        j = s.get(Job, a.job_id) if a.job_id else None
+        if j is None:
+            raise HTTPException(409, "This role was added by hand or from email, so there is no job description to tailor to")
         job = {"title": j.title, "company": j.company, "description": j.description, "skills": j.skills}
     try:
         master = load_master()
@@ -247,9 +321,9 @@ def cv_pdf(app_id: int, which: str = "tailored"):
         a = s.get(Application, app_id)
         if a is None:
             raise HTTPException(404, "Not found")
-        j = s.get(Job, a.job_id)
+        j = s.get(Job, a.job_id) if a.job_id else None
         tailored = a.tailored
-        company = j.company if j else "job"
+        company = j.company if j else (a.company or "job")
     try:
         cv = tailored["cv"] if which == "tailored" and tailored else load_master()
     except TailorError as exc:

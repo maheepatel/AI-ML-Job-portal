@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     smtp_port: int = 465
     smtp_user: str | None = None
     smtp_password: str | None = None
+    # Email status sync reads the same Gmail account over IMAP with the same app password.
+    imap_host: str = "imap.gmail.com"
+    mail_sync_days: int = 4  # look-back window per sync (runs twice a day, so overlap is deliberate)
+    ghost_after_days: int = 30  # applied with no reply for this long -> ghosted
     notify_to: str | None = None
 
     trust_proxy_headers: bool = False  # true on Fly/any reverse proxy that sets client-IP headers

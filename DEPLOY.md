@@ -279,8 +279,16 @@ Everything lives at `/apply` and is invisible until `GRADIENT_ADMIN_TOKEN` is se
 | GitHub → Actions secrets | `GRADIENT_SMTP_USER` | your Gmail address |
 | GitHub → Actions secrets | `GRADIENT_SMTP_PASSWORD` | a Gmail **app password** (Google Account → Security → 2-Step Verification → App passwords) |
 | GitHub → Actions secrets | `GRADIENT_NOTIFY_TO` | optional: a different address to receive alerts |
+| Render → Environment | `GRADIENT_SMTP_USER` + `GRADIENT_SMTP_PASSWORD` | optional, same values again: enables the **Sync email now** button on the Tracker |
 
 After every sweep the workflow tops up today's queue (cap `GRADIENT_DAILY_APPLY_CAP`, default 35;
 India or India/APAC/worldwide-remote roles, 0-4 yrs, posted in the last 14 days, at most 2 per company)
 and emails it. Scheduled sweeps email only when the queue gained roles; manual runs always email.
 Tailored CVs only reorder and reword the master CV: rewrites that add numbers or skills are rejected.
+
+**Email status sync.** After each sweep the workflow reads the last 4 days of job-related Gmail over
+IMAP with the same app password (read-only, mail stays unread) and moves the Tracker forward:
+confirmation → applied, test link → assessment, scheduling → interview, offer, rejection. Unknown
+companies become new tracked applications; 30 days of silence after applying → ghosted. Only the
+subject, sender, date and detected status are stored, never the email body. If Gmail refuses the
+login, check IMAP is on (Gmail → Settings → Forwarding and POP/IMAP).

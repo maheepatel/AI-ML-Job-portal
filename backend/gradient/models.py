@@ -141,10 +141,11 @@ class Application(Base):
     __tablename__ = "applications"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), unique=True, index=True)
+    # None for roles applied to outside Gradient (added by hand or found in the owner's email)
+    job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), unique=True, index=True, nullable=True)
     lane: Mapped[str] = mapped_column(String(10), default="direct")  # direct | tailor
     status: Mapped[str] = mapped_column(String(12), default="queued", index=True)
-    # queued | ready | approved | applied | skipped | interview | offer | rejected | ghosted
+    # queued | ready | approved | applied | skipped | assessment | interview | offer | rejected | ghosted
     # ready = packet prepared, waiting for the owner; approved = owner said yes, form not sent yet
     score: Mapped[int] = mapped_column(Integer, default=0)
     reasons: Mapped[dict] = mapped_column(JSON, default=dict)  # matched/missing skills, why, breakdown
@@ -156,6 +157,29 @@ class Application(Base):
     tailored: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     packet: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # owner/prepare.py: form answers, URL, letter
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    origin: Mapped[str] = mapped_column(String(10), default="queue")  # queue | manual | email
+    company: Mapped[str | None] = mapped_column(String(200), nullable=True)  # for rows with no job
+    title: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    last_email_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_email_kind: Mapped[str | None] = mapped_column(String(12), nullable=True)
+
+
+class MailEvent(Base):
+    """A job-related email seen by owner/mailsync.py. Subject and sender only: bodies are never stored."""
+
+    __tablename__ = "mail_events"
+    __table_args__ = (UniqueConstraint("message_key", name="uq_mail_message"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    message_key: Mapped[str] = mapped_column(String(40))  # sha1 of the Message-ID
+    application_id: Mapped[int | None] = mapped_column(ForeignKey("applications.id", ondelete="SET NULL"), nullable=True, index=True)
+    kind: Mapped[str] = mapped_column(String(12))  # applied | assessment | interview | offer | rejected
+    company: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    role: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    subject: Mapped[str] = mapped_column(String(300))
+    sender: Mapped[str] = mapped_column(String(200))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class HiringPost(Base):

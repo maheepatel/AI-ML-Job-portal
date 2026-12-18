@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { outreachApi, ownerApi, ownerToken, type OutreachItem, type OwnerApp, type QueueResponse, type ScrapeStatus, type Tailored } from "../api";
+import { outreachApi, ownerApi, ownerToken, type OutreachItem, type OwnerApp, type MailStatus, type QueueResponse, type ScrapeStatus, type Tailored } from "../api";
 import { timeAgo } from "../format";
 import { ScoreRing, TrustBadge } from "../components/ui";
 
@@ -114,16 +114,15 @@ function Owner({ features, onLogout }: { features: Record<string, boolean>; onLo
       {tab === "outreach" && <OutreachLog />}
       {tab === "batch" && <BatchReview />}
       {tab !== "outreach" && tab !== "batch" && !data && !err && <p className="muted">Loading…</p>}
-      {tab !== "outreach" && tab !== "batch" && data && items.length === 0 && (
+      {tab !== "outreach" && tab !== "batch" && tab !== "tracker" && data && items.length === 0 && (
         <div className="empty">
-          {tab === "tracker" ? "Nothing applied yet. Mark roles as applied from the queue and they show up here."
-            : "Nothing here. Click “Top up today's queue”, or wait for the next sweep."}
+          Nothing here. Click “Top up today's queue”, or wait for the next sweep.
         </div>
       )}
       <div className="owner-list">
-        {tab !== "outreach" && tab !== "batch" && items.map((a) => tab === "tracker"
-          ? <TrackerRow key={a.id} a={a} onPatch={(b) => patch(a, b)} />
-          : <QueueCard key={a.id} a={a} canTailor={!!features.tailoring} onPatch={(b) => patch(a, b)} />)}
+        {tab === "tracker" && data && <TrackerView items={items} counts={data.counts} onPatch={patch} onReload={load} />}
+        {tab !== "outreach" && tab !== "batch" && tab !== "tracker" && items.map((a) =>
+          <QueueCard key={a.id} a={a} canTailor={!!features.tailoring} onPatch={(b) => patch(a, b)} />)}
       </div>
     </div>
   );
@@ -308,7 +307,7 @@ function QueueCard({ a, canTailor, onPatch }: { a: OwnerApp; canTailor: boolean;
           <Link to={`/jobs/${j.id}`} className="owner-title">{j.title}</Link>
           <div className="caption">{j.company} · {where}{j.live_since && ` · live ${timeAgo(j.live_since)}`} · via {j.source}</div>
         </div>
-        <TrustBadge label={j.trust_label} />
+        {j.trust_label && <TrustBadge label={j.trust_label} />}
       </div>
       <div className="owner-skills">
         {(a.reasons.matched_skills ?? []).slice(0, 6).map((s) => <span key={s} className="skill have">{s}</span>)}
@@ -316,7 +315,7 @@ function QueueCard({ a, canTailor, onPatch }: { a: OwnerApp; canTailor: boolean;
       </div>
       {a.reasons.why && <div className="caption">{a.reasons.why.join(" · ")}</div>}
       <div className="owner-btns">
-        <a className="btn btn-ink btn-sm" href={j.url} target="_blank" rel="noreferrer">Open &amp; apply ↗</a>
+        <a className="btn btn-ink btn-sm" href={j.url ?? undefined} target="_blank" rel="noreferrer">Open &amp; apply ↗</a>
         <button type="button" className="btn btn-ghost" onClick={() => onPatch({ status: "applied" })}>Mark applied</button>
         {canTailor && <button type="button" className={`btn ${a.lane === "tailor" ? "btn-mint btn-sm" : "btn-ghost"}`} onClick={() => setOpen((o) => !o)}>{open ? "Hide CV" : a.tailored ? "Tailored CV" : "Tailor CV"}</button>}
         <button type="button" className="btn btn-ghost" onClick={() => ownerApi.pdf(a.id, "master", filename)}>Master CV</button>
@@ -414,20 +413,144 @@ function closest(text: string, options: string[]): string {
 
 // ---------------------------------------------------------------- tracker
 
-const STATUSES = ["applied", "interview", "offer", "rejected", "ghosted", "queued"];
+const STATUSES = ["applied", "assessment", "interview", "offer", "rejected", "ghosted", "queued"];
+const PIPELINE: [string, string][] = [["applied", "Applied"], ["assessment", "Assessment"], ["interview", "Interview"],
+  ["offer", "Offer"], ["rejected", "Rejected"], ["ghosted", "Ghosted"]];
+const KIND_LABEL: Record<string, string> = { applied: "Confirmation", assessment: "Assessment", interview: "Interview invite",
+  offer: "Offer", rejected: "Rejection" };
 
-function TrackerRow({ a, onPatch }: { a: OwnerApp; onPatch: (b: { status?: string; notes?: string; follow_up_days?: number }) => void }) {
+function TrackerView({ items, counts, onPatch, onReload }: {
+  items: OwnerApp[]; counts: Record<string, number>;
+  onPatch: (a: OwnerApp, b: { status?: string; notes?: string; follow_up_days?: number }) => void; onReload: () => void;
+}) {
+  const [filter, setFilter] = useState<string | null>(null);
+  const [q, setQ] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const needle = q.trim().toLowerCase();
+  const shown = items.filter((a) => (!filter || a.status === filter)
+    && (!needle || `${a.job?.company} ${a.job?.title} ${a.notes ?? ""}`.toLowerCase().includes(needle)));
+  const remove = async (a: OwnerApp) => {
+    if (!confirm(`Remove ${a.job?.company} from the tracker?`)) return;
+    try { await ownerApi.remove(a.id); onReload(); } catch (e) { setErr((e as Error).message); }
+  };
+  return (
+    <div className="owner-list">
+      <MailPanel onSynced={onReload} />
+      <div className="tracker-pipeline" role="group" aria-label="Filter by status">
+        {PIPELINE.map(([k, label]) => (
+          <button key={k} type="button" className={`tracker-stage s-${k}${filter === k ? " on" : ""}`} aria-pressed={filter === k}
+            onClick={() => setFilter(filter === k ? null : k)}>
+            <b>{counts[k] ?? 0}</b><span>{label}</span>
+          </button>
+        ))}
+      </div>
+      <div className="tracker-tools">
+        <input className="owner-notes" style={{ flex: 1, margin: 0 }} value={q} onChange={(e) => setQ(e.target.value)}
+          placeholder="Search company, role or notes" aria-label="Search applications" />
+        <button type="button" className="btn btn-ghost" onClick={() => setAdding((v) => !v)}>{adding ? "Close" : "+ Add application"}</button>
+      </div>
+      {adding && <AddApplication onAdded={() => { setAdding(false); onReload(); }} />}
+      {err && <p className="owner-err" role="alert">{err}</p>}
+      {shown.length === 0 && (
+        <div className="empty">{items.length === 0
+          ? "Nothing tracked yet. Mark roles as applied from the queue, add one by hand, or sync your email."
+          : "No applications match this filter."}</div>
+      )}
+      {shown.map((a) => <TrackerRow key={a.id} a={a} onPatch={(b) => onPatch(a, b)} onRemove={a.job_id == null ? () => remove(a) : undefined} />)}
+    </div>
+  );
+}
+
+function MailPanel({ onSynced }: { onSynced: () => void }) {
+  const [st, setSt] = useState<MailStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  useEffect(() => { ownerApi.mail().then(setSt).catch(() => setSt(null)); }, []);
+  const sync = async () => {
+    setBusy(true); setMsg(null);
+    try {
+      const r = await ownerApi.mailSync();
+      setMsg(`Read ${r.job_mails ?? 0} job emails: ${r.updated ?? 0} status changes, ${r.created ?? 0} new applications found.`);
+      setSt(await ownerApi.mail());
+      onSynced();
+    } catch (e) { setMsg((e as Error).message); } finally { setBusy(false); }
+  };
+  if (!st) return null;
+  const last = st.last_sync;
+  return (
+    <section className="owner-scrape">
+      <div style={{ minWidth: 0 }}>
+        <b>Email sync</b>
+        <div className="caption">
+          {!st.configured ? "Off. Add GRADIENT_SMTP_USER and GRADIENT_SMTP_PASSWORD (a Gmail app password) on Render, and turn on IMAP in Gmail settings."
+            : last ? (last.ok ? `Last checked ${timeAgo(last.at)}: ${last.job_mails ?? 0} job emails, ${last.updated ?? 0} updates, ${last.created ?? 0} new.`
+              : `Last try ${timeAgo(last.at)} failed: ${last.reason}`)
+            : "Reads job emails (confirmations, tests, interviews, rejections) and updates statuses. Runs after every sweep."}
+        </div>
+        {msg && <div className="caption" role="status">{msg}</div>}
+      </div>
+      {st.configured && <button type="button" className="btn btn-ghost" onClick={sync} disabled={busy}>{busy ? "Reading inbox…" : "Sync email now"}</button>}
+    </section>
+  );
+}
+
+function AddApplication({ onAdded }: { onAdded: () => void }) {
+  const [f, setF] = useState({ company: "", title: "", url: "", status: "applied", applied_on: new Date().toISOString().slice(0, 10) });
+  const [err, setErr] = useState<string | null>(null);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    try {
+      await ownerApi.add({ company: f.company, title: f.title || undefined, url: f.url || undefined, status: f.status, applied_on: f.applied_on || undefined });
+      onAdded();
+    } catch (x) { setErr((x as Error).message); }
+  };
+  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
+  return (
+    <form className="owner-card tracker-add" onSubmit={submit}>
+      <input required value={f.company} onChange={set("company")} placeholder="Company" aria-label="Company" />
+      <input value={f.title} onChange={set("title")} placeholder="Role" aria-label="Role" />
+      <input value={f.url} onChange={set("url")} placeholder="Job link (optional)" aria-label="Job link" type="url" />
+      <select value={f.status} onChange={set("status")} aria-label="Status">
+        {PIPELINE.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+      </select>
+      <input type="date" value={f.applied_on} onChange={set("applied_on")} aria-label="Applied on" />
+      <button type="submit" className="btn">Add</button>
+      {err && <p className="owner-err" role="alert">{err}</p>}
+    </form>
+  );
+}
+
+function TrackerRow({ a, onPatch, onRemove }: {
+  a: OwnerApp; onPatch: (b: { status?: string; notes?: string; follow_up_days?: number }) => void; onRemove?: () => void;
+}) {
   const [notes, setNotes] = useState(a.notes ?? "");
+  const [open, setOpen] = useState(false);
   const j = a.job;
   const due = a.follow_up_at && new Date(a.follow_up_at).getTime() < Date.now() && a.status === "applied";
+  const emails = a.emails ?? [];
   return (
     <article className="owner-card owner-row">
       <div style={{ flex: 1, minWidth: 0 }}>
-        {j ? <Link to={`/jobs/${j.id}`} className="owner-title">{j.title}</Link> : <b>Job removed</b>}
+        {j?.id ? <Link to={`/jobs/${j.id}`} className="owner-title">{j.title}</Link>
+          : j?.url ? <a href={j.url} target="_blank" rel="noreferrer" className="owner-title">{j.title}</a>
+            : <b className="owner-title">{j?.title ?? "Job removed"}</b>}
+        {a.origin !== "queue" && <span className="tracker-origin">{a.origin === "email" ? "from email" : "added by you"}</span>}
         <div className="caption">
           {j?.company} · applied {a.applied_at ? timeAgo(a.applied_at) : "-"}
           {a.follow_up_at && a.status === "applied" && (due ? <b className="owner-due"> · follow up now</b> : ` · follow up ${new Date(a.follow_up_at).toLocaleDateString()}`)}
         </div>
+        {emails.length > 0 && (
+          <button type="button" className="tracker-mail" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+            <span className={`tracker-dot s-${emails[0].kind}`} /> {KIND_LABEL[emails[0].kind] ?? emails[0].kind} email {timeAgo(emails[0].at)}
+            {emails.length > 1 && ` · ${emails.length} emails`} {open ? "▴" : "▾"}
+          </button>
+        )}
+        {open && (
+          <ul className="tracker-mails">
+            {emails.map((m, i) => <li key={i}><span className={`tracker-dot s-${m.kind}`} /> <b>{KIND_LABEL[m.kind] ?? m.kind}</b> · {m.subject} <span className="caption">({timeAgo(m.at)})</span></li>)}
+          </ul>
+        )}
         <input className="owner-notes" value={notes} placeholder="Notes: recruiter name, referral, round…" onChange={(e) => setNotes(e.target.value)} onBlur={() => notes !== (a.notes ?? "") && onPatch({ notes })} aria-label="Notes" />
       </div>
       <div className="owner-row-side">
@@ -435,6 +558,7 @@ function TrackerRow({ a, onPatch }: { a: OwnerApp; onPatch: (b: { status?: strin
           {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
         </select>
         {a.status === "applied" && <button type="button" className="btn btn-ghost" onClick={() => onPatch({ follow_up_days: 7 })}>Followed up</button>}
+        {onRemove && <button type="button" className="btn btn-ghost" onClick={onRemove}>Remove</button>}
       </div>
     </article>
   );

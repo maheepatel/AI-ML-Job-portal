@@ -86,6 +86,46 @@ def init_db() -> None:
     _seed_if_empty()
     Base.metadata.create_all(engine)
     _add_missing_columns()
+    _relax_not_null()
+
+
+# Columns that became optional after their table was first created on Postgres.
+_NOW_NULLABLE = (("applications", "job_id"),)
+
+
+def _relax_not_null() -> None:
+    if _is_sqlite:
+        _relax_not_null_sqlite()
+        return
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table, column in _NOW_NULLABLE:
+            if not insp.has_table(table):
+                continue
+            col = next((c for c in insp.get_columns(table) if c["name"] == column), None)
+            if col is not None and not col["nullable"]:
+                conn.execute(text(f'ALTER TABLE {table} ALTER COLUMN "{column}" DROP NOT NULL'))
+
+
+def _relax_not_null_sqlite() -> None:
+    """SQLite can't drop NOT NULL in place: copy the table into its current model definition."""
+    for table, column in _NOW_NULLABLE:
+        with engine.connect() as conn:
+            info = conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()
+        if not any(r[1] == column and r[3] for r in info):  # r[1]=name, r[3]=notnull
+            continue
+        cols = ", ".join(f'"{r[1]}"' for r in info if r[1] in Base.metadata.tables[table].c)
+        with engine.begin() as conn:
+            conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            conn.exec_driver_sql("PRAGMA legacy_alter_table=ON")  # keep other tables' foreign keys pointing at the name
+            for (name,) in conn.exec_driver_sql(f"SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='{table}' AND sql IS NOT NULL").fetchall():
+                conn.exec_driver_sql(f'DROP INDEX "{name}"')
+            conn.exec_driver_sql(f"ALTER TABLE {table} RENAME TO {table}__old")
+            Base.metadata.tables[table].create(conn)
+            conn.exec_driver_sql(f"INSERT INTO {table} ({cols}) SELECT {cols} FROM {table}__old")
+            conn.exec_driver_sql(f"DROP TABLE {table}__old")
+            conn.exec_driver_sql("PRAGMA legacy_alter_table=OFF")
+            conn.exec_driver_sql("PRAGMA foreign_keys=ON")
 
 
 def _seed_if_empty() -> None:
