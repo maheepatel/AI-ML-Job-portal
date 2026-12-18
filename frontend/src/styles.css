@@ -328,3 +328,9 @@ h1, h2, h3, h4 { font-family: var(--display); font-weight: 700; margin: 0; line-
   .tracker-add { grid-template-columns: 1fr 1fr; }
   .tracker-tools { flex-wrap: wrap; }
 }
+
+/* ---- cold outreach playbook */
+.playbook summary { cursor: pointer; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.playbook-rules { margin: 10px 0; padding-left: 18px; display: grid; gap: 4px; }
+.playbook-item { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--line, #e5e7eb); }
+.playbook-item p { margin: 4px 0 0; font-size: 14px; line-height: 1.45; }

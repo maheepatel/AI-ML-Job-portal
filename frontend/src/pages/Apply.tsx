@@ -568,6 +568,35 @@ function TrackerRow({ a, onPatch, onRemove }: {
 
 const OUTREACH_STATUSES = ["sent", "replied", "call", "no-reply", "bounced"];
 
+const PLAYBOOK: [string, string][] = [
+  ["Founder, just funded", "Hi [first name], congrats on the [round]. I [one concrete result with a number]. I'd like to help [product] with [one specific ML problem you noticed]. Worth a 15-minute chat this week or next?"],
+  ["Hiring manager, open role", "Hi [first name], I read [their post/talk/repo] and [one honest reaction or question]. I [two short proofs]. I applied for [role]: would you be up for a quick call this week or next?"],
+  ["Under 40 words, no links", "Hi [first name], I've been building [relevant thing] and have two ideas for [their ML feature]. Can I send them over?"],
+  ["Referral DM to an engineer", "Hey [first name], I'm applying for [role link] on your team. I [one matching proof]. Would you be open to submitting me as a referral? Happy to send a 3-line blurb you can paste."],
+  ["Reply to a hiring post", "Hi [first name], saw your post about [role]. I [one proof matching what they asked for]. [One question about the role]. Can I send my details?"],
+  ["Follow-up (once, day 5)", "Bumping this in case it got buried. [One new thing: a small demo, a shipped update, an idea for them.]"],
+];
+
+function Playbook() {
+  const [copied, setCopied] = useState<number | null>(null);
+  return (
+    <details className="owner-card playbook">
+      <summary><b>How to write it</b> <span className="caption">2-4 sentences, one small ask, real proof, your own words. Follow up once.</span></summary>
+      <ul className="caption playbook-rules">
+        <li>Write to the founder or hiring manager, not recruiters. Ask for a chat "this week or next", not a job.</li>
+        <li>Personalise only with things you actually read. No resume attachment: link one thing you built.</li>
+        <li>Brackets are for you to fill. Don't send AI-written text; it's obvious and it kills replies.</li>
+      </ul>
+      {PLAYBOOK.map(([title, text], i) => (
+        <div key={title} className="playbook-item">
+          <div><b>{title}</b><p>{text}</p></div>
+          <button type="button" className="btn btn-ghost" onClick={() => { navigator.clipboard?.writeText(text); setCopied(i); }}>{copied === i ? "Copied" : "Copy"}</button>
+        </div>
+      ))}
+    </details>
+  );
+}
+
 function OutreachLog() {
   const [d, setD] = useState<{ items: OutreachItem[]; today: number; target: number; reply_rate: number | null } | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -593,6 +622,7 @@ function OutreachLog() {
           <div className="owner-bar"><span style={{ width: `${pct}%` }} /></div>
         </div>
       </section>
+      <Playbook />
       {d.items.length === 0 && <div className="empty">No emails logged yet.</div>}
       {d.items.map((o) => (
         <article key={o.id} className="owner-card owner-row">
