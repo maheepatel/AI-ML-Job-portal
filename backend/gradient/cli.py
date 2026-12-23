@@ -58,10 +58,10 @@ def main() -> None:
         try:
             print(json.dumps(asyncio.run(run_pipeline("manual", only, not args.no_liveness)), indent=2, default=str))
         except Exception as exc:
-            from .db import explain_db_error
+            from .db import diagnose_db
 
             if os.environ.get("GITHUB_ACTIONS"):  # an annotation shows on the run page without opening the logs
-                print(f"::error title=Sweep failed::{explain_db_error(exc)}", flush=True)
+                print(f"::error title=Sweep failed::{diagnose_db(exc)}", flush=True)
             raise
     elif args.cmd == "liveness":
         from .db import init_db

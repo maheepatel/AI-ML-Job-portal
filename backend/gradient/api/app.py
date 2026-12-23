@@ -20,7 +20,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, defer
 
 from ..config import settings
-from ..db import SessionLocal, aware, engine, explain_db_error, init_db, utcnow
+from ..db import SessionLocal, aware, diagnose_db, engine, explain_db_error, init_db, utcnow
 from ..domain.matching import match_jobs, profile_from_pdf
 from ..domain.normalize import EU_COUNTRIES
 from ..models import Board, Job, ScrapeRun, SourceRun
@@ -202,7 +202,7 @@ def health_db():
                 s.scalar(select(1))
             return {"ok": True}
         except OperationalError as exc:
-            return {"ok": False, "reason": explain_db_error(exc)}
+            return {"ok": False, "reason": diagnose_db(exc)}
 
     return cached(("health-db",), 60, probe)
 

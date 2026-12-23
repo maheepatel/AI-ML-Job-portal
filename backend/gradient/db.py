@@ -67,6 +67,25 @@ def explain_db_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {msg}"
 
 
+def diagnose_db(exc: BaseException) -> str:
+    """explain_db_error, but sees past "Network is unreachable": the driver tries every address and
+    reports only the last failure, which on hosts without IPv6 hides the server's real answer."""
+    if _is_sqlite or "unreachable" not in str(exc).lower():
+        return explain_db_error(exc)
+    import socket
+
+    import psycopg
+
+    url = engine.url
+    try:
+        ipv4 = socket.getaddrinfo(url.host, url.port or 5432, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+        psycopg.connect(engine.url.set(drivername="postgresql").render_as_string(hide_password=False),
+                        hostaddr=ipv4, connect_timeout=15).close()
+        return "Reachable over IPv4 only; the first attempt failed: " + explain_db_error(exc)
+    except Exception as real:
+        return explain_db_error(real)
+
+
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 
