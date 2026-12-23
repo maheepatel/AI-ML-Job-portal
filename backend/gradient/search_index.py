@@ -16,16 +16,17 @@ from .models import Artifact, Job, ScrapeRun
 log = logging.getLogger("gradient.search_index")
 
 NAME = "match_index"
+TEXT_CHARS = 3000  # cut in the database, so the rest never crosses the network
 LIVE_SINCE = func.coalesce(Job.posted_at, Job.first_seen_at)
 
 
 def load_rows(session: Session) -> list[dict]:
     rows = session.execute(
-        select(Job.id, Job.title, Job.skills, Job.description, Job.exp_min, Job.seniority, Job.city, Job.country,
+        select(Job.id, Job.title, Job.skills, func.substr(Job.description, 1, TEXT_CHARS).label("text"), Job.exp_min, Job.seniority, Job.city, Job.country,
                Job.work_mode, Job.role_family, Job.trust_score, LIVE_SINCE.label("live"))
         .where(Job.status == "open", Job.duplicate_of.is_(None), Job.trust_label != "likely_scam")
     ).all()
-    return [{"id": r.id, "title": r.title, "skills": r.skills or [], "text": (r.description or "")[:3000],
+    return [{"id": r.id, "title": r.title, "skills": r.skills or [], "text": r.text or "",
              "exp_min": r.exp_min, "seniority": r.seniority, "city": r.city, "country": r.country,
              "work_mode": r.work_mode, "role_family": r.role_family, "trust_score": r.trust_score,
              "live_since": aware(r.live)} for r in rows]

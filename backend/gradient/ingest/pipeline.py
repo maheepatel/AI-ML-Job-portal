@@ -11,7 +11,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from ..config import settings
 from ..db import aware, init_db, session_scope, utcnow
@@ -129,7 +129,10 @@ def _process_source(session: Session, run: ScrapeRun, src: Source, result: Fetch
         session.add(sr)
         return {"ok": False}
 
-    existing = {j.source_job_id: j for j in session.scalars(select(Job).where(Job.source_key == src.key))}
+    # The long text columns are only written here, never read. Loading them for every stored job
+    # used up Neon's monthly transfer allowance (5 GB) and got the database suspended.
+    existing = {j.source_job_id: j for j in session.scalars(
+        select(Job).options(defer(Job.description), defer(Job.trust_reasons)).where(Job.source_key == src.key))}
     new = kept = closed = reopened = 0
     # A job without a source date that shows up on a listing we had already swept was posted
     # since that sweep, so "now" is an honest posted time. On a first sweep it stays unknown.
@@ -148,10 +151,10 @@ def _process_source(session: Session, run: ScrapeRun, src: Source, result: Fetch
                     job.status, job.closed_at, job.close_reason, job.close_evidence = "open", None, None, None
                     job.reopened_count += 1
                     reopened += 1
+                    touched_fps.add(job.fingerprint)  # unchanged jobs keep their score; re-reading them is wasted transfer
                 job.last_seen_at = job.last_verified_at = now
                 job.missed_runs = 0
                 kept += 1
-                touched_fps.add(job.fingerprint)
             continue
 
         chash = hashlib.sha1(f"{CLASSIFIER_VERSION}|{raw.title}|{raw.location}|{raw.url}|{raw.description}".encode("utf-8", "ignore")).hexdigest()[:16]

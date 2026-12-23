@@ -16,10 +16,11 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, defer
 
 from ..config import settings
-from ..db import SessionLocal, aware, engine, init_db, utcnow
+from ..db import SessionLocal, aware, engine, explain_db_error, init_db, utcnow
 from ..domain.matching import match_jobs, profile_from_pdf
 from ..domain.normalize import EU_COUNTRIES
 from ..models import Board, Job, ScrapeRun, SourceRun
@@ -35,16 +36,24 @@ FAMILIES = ["ML Engineer", "Data Scientist", "AI Engineer / LLM", "Research", "C
 
 @app.on_event("startup")
 def _startup() -> None:
-    init_db()
+    # The site must come up even when the database is down (e.g. Neon's monthly allowance is used up):
+    # crashing here put Render in an endless restart loop where even /api/health never answered.
+    try:
+        init_db()
+    except OperationalError as exc:
+        log.error("starting without a database: %s", explain_db_error(exc))
 
-    def warm():  # load (or build) the match index off the request path
+    def warm():  # build the match index off the request path
         try:
             with db() as s:
                 ensure_index(s)
         except Exception:
             log.exception("match index warm-up failed")
 
-    threading.Thread(target=warm, daemon=True).start()
+    # Hosted: the stored index (~14 MB) is loaded on the first match request instead, because free
+    # instances restart many times a day and each load counts toward the database transfer allowance.
+    if engine.dialect.name == "sqlite":
+        threading.Thread(target=warm, daemon=True).start()
 
     if settings.embedded_worker:
         from ..worker import start_embedded
@@ -182,6 +191,20 @@ def health():
     # Database *type* only (never the URL): a missing GRADIENT_DATABASE_URL silently falls back to
     # a throwaway SQLite file, which looks like "deployed but empty" unless this says so.
     return {"ok": True, "database": engine.dialect.name, "profile": bool(settings.profile_json or settings.profile_file.exists())}
+
+
+@app.get("/api/health/db")
+def health_db():
+    """Can we reach the database, and if not, why (address removed). Not Render's health check."""
+    def probe():
+        try:
+            with db() as s:
+                s.scalar(select(1))
+            return {"ok": True}
+        except OperationalError as exc:
+            return {"ok": False, "reason": explain_db_error(exc)}
+
+    return cached(("health-db",), 60, probe)
 
 
 @app.get("/api/jobs")
@@ -378,6 +401,10 @@ async def _request_context(request: Request, call_next):
             return JSONResponse({"detail": exc.detail, "request_id": request_id}, status_code=exc.status_code)
     try:
         response = await call_next(request)
+    except OperationalError as exc:
+        log.error("database unavailable request_id=%s path=%s: %s", request_id, request.url.path, explain_db_error(exc))
+        return JSONResponse({"detail": "The job database is temporarily unavailable. Please try again later.",
+                             "request_id": request_id}, status_code=503)
     except Exception:
         log.exception("unhandled error request_id=%s path=%s", request_id, request.url.path)
         return JSONResponse({"detail": "Internal error", "request_id": request_id}, status_code=500)

@@ -9,6 +9,7 @@ import re
 from datetime import timedelta
 
 from sqlalchemy import and_, or_, select
+from sqlalchemy.orm import defer
 
 from ..db import session_scope, utcnow
 from ..models import Job
@@ -76,10 +77,14 @@ async def check_job(http: Http, job: Job) -> tuple[str, str] | None:
         return None
 
 
+# Checks need the URL and dates only; the text columns are most of a row's size.
+_LIGHT = (defer(Job.description), defer(Job.trust_reasons))
+
+
 async def run_liveness(http: Http, limit: int) -> dict:
     with session_scope() as s:
         jobs = list(s.scalars(
-            select(Job)
+            select(Job).options(*_LIGHT)
             .where(Job.status == "open", Job.duplicate_of.is_(None),
                    # Authoritative listings already verify their jobs every run; re-check those
                    # only once they go missing. Everything else gets a URL check every ~20h.
@@ -93,8 +98,14 @@ async def run_liveness(http: Http, limit: int) -> dict:
     now = utcnow()
     closed, closed_fps = 0, set()
     with session_scope() as s:
+        ids = [j.id for j in jobs]
+        rows = {}
+        for i in range(0, len(ids), 500):
+            rows.update({r.id: r for r in s.scalars(select(Job).options(*_LIGHT).where(Job.id.in_(ids[i: i + 500])))})
         for job, verdict in zip(jobs, verdicts):
-            row = s.get(Job, job.id)
+            row = rows.get(job.id)
+            if row is None:
+                continue
             row.last_checked_at = now
             if verdict is None:
                 continue

@@ -55,7 +55,14 @@ def main() -> None:
         from .ingest.pipeline import run_pipeline
 
         only = set(args.only.split(",")) if args.only else None
-        print(json.dumps(asyncio.run(run_pipeline("manual", only, not args.no_liveness)), indent=2, default=str))
+        try:
+            print(json.dumps(asyncio.run(run_pipeline("manual", only, not args.no_liveness)), indent=2, default=str))
+        except Exception as exc:
+            from .db import explain_db_error
+
+            if os.environ.get("GITHUB_ACTIONS"):  # an annotation shows on the run page without opening the logs
+                print(f"::error title=Sweep failed::{explain_db_error(exc)}", flush=True)
+            raise
     elif args.cmd == "liveness":
         from .db import init_db
         from .ingest.base import Http

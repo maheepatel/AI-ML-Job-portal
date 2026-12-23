@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -29,6 +30,7 @@ if _is_sqlite:
 else:
     # Pooled endpoints (PgBouncer, e.g. Neon "-pooler" hosts) break server-side prepared statements.
     _connect_args = {"prepare_threshold": None} if "-pooler" in DATABASE_URL else {}
+    _connect_args["connect_timeout"] = 15
 
 engine = create_engine(
     DATABASE_URL,
@@ -49,6 +51,20 @@ if _is_sqlite:
         cur.execute("PRAGMA synchronous=NORMAL")
         cur.execute("PRAGMA foreign_keys=ON")
         cur.close()
+
+
+_DB_ADDRESS = re.compile(r"postgres(ql)?(\+\w+)?://\S+|\S*neon\.tech\S*|\b\d{1,3}(\.\d{1,3}){3}\b|\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){3,}", re.I)
+
+
+def explain_db_error(exc: BaseException) -> str:
+    """One public-safe line: what went wrong and what to do, with no database address in it."""
+    msg = " ".join(_DB_ADDRESS.sub("[redacted]", str(exc)).split())[:400]
+    low = msg.lower()
+    if "quota" in low or "53000" in low or "exceeded the" in low:
+        return f"Database suspended: the Neon plan's monthly allowance is used up (Neon console > Usage). It returns when the billing period resets or the plan is upgraded. [{msg}]"
+    if "password authentication" in low:
+        return f"Database login refused: the saved connection string is out of date. [{msg}]"
+    return f"{type(exc).__name__}: {msg}"
 
 
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
